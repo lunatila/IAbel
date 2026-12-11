@@ -7,6 +7,8 @@ import os
 import sys
 import hashlib
 import unicodedata
+
+import requests
 from dataclasses import replace
 from typing import AsyncIterator, List, Dict, Any, Optional
 from pathlib import Path
@@ -18,6 +20,7 @@ from processors.pdf_processor import PDFProcessor
 from vectorstore.chroma_store import LocalVectorStore
 from embeddings.local_embedder import LocalEmbedder
 from models.gemini_client import GeminiClient
+from models.ollama_client import OllamaClient
 from citations.metadata_extractor_v3 import MetadataExtractorV3, DocumentMetadata
 
 
@@ -73,6 +76,13 @@ class RAGv3System:
         llm_model = llm_model or os.getenv("GEMINI_MODEL", "gemini-flash-latest")
         print(f"🤖 Initializing Gemini LLM: {llm_model}")
         self.llm_client = GeminiClient(model_name=llm_model)
+
+        # Reserva local: se o Gemini falhar (cota, 503, sem internet), responde com o Ollama.
+        # O cliente só é criado no primeiro uso, para não atrasar a inicialização.
+        self.local_fallback_enabled = os.getenv("LOCAL_LLM_FALLBACK", "1") != "0"
+        self.local_model_name = os.getenv("OLLAMA_MODEL", "llama3.2:3b")
+        self.ollama_base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+        self._local_client: Optional[OllamaClient] = None
 
         # Document metadata cache (filename -> DocumentMetadata)
         self.document_metadata_cache: Dict[str, DocumentMetadata] = {}
@@ -291,12 +301,24 @@ class RAGv3System:
 
         _, system_prompt = self._build_context_and_prompt(search_results)
 
-        answer = self.llm_client.generate_response(
-            prompt=question,
-            system_prompt=system_prompt,
-            max_tokens=2048,
-            temperature=0.3
-        )
+        llm_used = self.llm_client.model_name
+        try:
+            answer = self.llm_client.generate_response(
+                prompt=question,
+                system_prompt=system_prompt,
+                max_tokens=2048,
+                temperature=0.3
+            )
+        except Exception as e:
+            local = self._get_local_client(e)
+            _, local_prompt = self._build_context_and_prompt(search_results, include_reasoning=False)
+            answer = self.LOCAL_FALLBACK_NOTICE.format(model=local.model_name) + local.generate_response(
+                prompt=question,
+                system_prompt=local_prompt,
+                max_tokens=1024,
+                temperature=0.3
+            )
+            llm_used = local.model_name
 
         confidences = [r.get('similarity', 0) for r in search_results]
         avg_confidence = sum(confidences[:3]) / min(3, len(confidences)) if confidences else 0
@@ -309,23 +331,48 @@ class RAGv3System:
             'total_sources': len(search_results),
             'sources': sources,
             'enhanced': True,
-            'generation_mode': 'rag_v3'
+            'generation_mode': 'rag_v3',
+            'llm_used': llm_used
         }
 
-    def _build_context_and_prompt(self, search_results: List[Dict[str, Any]]) -> tuple[str, str]:
-        """Return (context_text, system_prompt) from search results."""
+    LOCAL_FALLBACK_NOTICE = "*(Gemini indisponível no momento; resposta gerada pelo modelo local {model}.)*\n\n"
+
+    def _get_local_client(self, gemini_error: Exception) -> OllamaClient:
+        """Return the local Ollama client, or re-raise the Gemini error if it cannot be used."""
+        if not self.local_fallback_enabled:
+            raise gemini_error
+        print(f"⚠️ Gemini falhou ({gemini_error}); usando o modelo local {self.local_model_name}")
+        if self._local_client is None:
+            # Confere antes de criar o cliente: o construtor do OllamaClient baixaria o modelo se faltasse.
+            try:
+                tags = requests.get(f"{self.ollama_base_url}/api/tags", timeout=5).json()
+                installed = {m['name'] for m in tags.get('models', [])}
+            except Exception:
+                print("⚠️ Ollama não está rodando; sem reserva local")
+                raise gemini_error
+            if self.local_model_name not in installed:
+                print(f"⚠️ Modelo {self.local_model_name} não está instalado no Ollama; sem reserva local")
+                raise gemini_error
+            # Carregar o modelo na primeira pergunta leva ~50 s, por isso o timeout maior.
+            self._local_client = OllamaClient(base_url=self.ollama_base_url,
+                                              model_name=self.local_model_name,
+                                              timeout=300)
+        return self._local_client
+
+    def _build_context_and_prompt(self, search_results: List[Dict[str, Any]],
+                                  include_reasoning: bool = True) -> tuple[str, str]:
+        """Return (context_text, system_prompt) from search results.
+
+        Small local models tend to print the reasoning steps in the answer, so the
+        local fallback leaves the REASONING PROCESS section out.
+        """
         context_parts = []
         for result in search_results:
             citation = result['metadata'].get('citation', '(Unknown, n.d.)')
             context_parts.append(f"{citation}:\n{result['content']}")
         context_text = "\n\n---\n\n".join(context_parts)
 
-        system_prompt = f"""You are an expert assistant in Reservoir Engineering and Petroleum Engineering.
-
-REFERENCE DOCUMENTS:
-{context_text}
-
-REASONING PROCESS:
+        reasoning = """REASONING PROCESS:
 Before writing your answer, reason through the question step by step:
 1. Identify what the question is really asking (core concept, comparison, limitation, mechanism, etc.)
 2. Scan the reference documents for directly relevant passages
@@ -333,7 +380,14 @@ Before writing your answer, reason through the question step by step:
 4. Synthesize across documents if multiple sources address the same point
 5. Only then compose the final answer
 
-INSTRUCTIONS:
+""" if include_reasoning else ""
+
+        system_prompt = f"""You are an expert assistant in Reservoir Engineering and Petroleum Engineering.
+
+REFERENCE DOCUMENTS:
+{context_text}
+
+{reasoning}INSTRUCTIONS:
 - Answer in Brazilian Portuguese with technical precision, even when the reference documents are in English
 - Keep established English technical terms and model names as they are (e.g. CRM, INSIM-FT, front tracking)
 - Synthesize and summarize information from the reference documents to answer the question fully
@@ -388,14 +442,34 @@ INSTRUCTIONS:
         yield {'type': 'generation_start'}
 
         full_answer = ""
-        async for token in self.llm_client.generate_response_stream(
-            prompt=question,
-            system_prompt=system_prompt,
-            max_tokens=2048,
-            temperature=0.3
-        ):
-            full_answer += token
-            yield {'type': 'token', 'content': token}
+        llm_used = self.llm_client.model_name
+        try:
+            async for token in self.llm_client.generate_response_stream(
+                prompt=question,
+                system_prompt=system_prompt,
+                max_tokens=2048,
+                temperature=0.3
+            ):
+                full_answer += token
+                yield {'type': 'token', 'content': token}
+        except Exception as e:
+            # Depois que parte da resposta já saiu, trocar de modelo misturaria duas respostas.
+            if full_answer:
+                raise
+            local = self._get_local_client(e)
+            _, local_prompt = self._build_context_and_prompt(search_results, include_reasoning=False)
+            notice = self.LOCAL_FALLBACK_NOTICE.format(model=local.model_name)
+            full_answer = notice
+            yield {'type': 'token', 'content': notice}
+            async for token in local.generate_response_stream(
+                prompt=question,
+                system_prompt=local_prompt,
+                max_tokens=1024,
+                temperature=0.3
+            ):
+                full_answer += token
+                yield {'type': 'token', 'content': token}
+            llm_used = local.model_name
 
         confidences = [r.get('similarity', 0) for r in search_results]
         avg_confidence = sum(confidences[:3]) / min(3, len(confidences)) if confidences else 0
@@ -409,7 +483,8 @@ INSTRUCTIONS:
             'total_sources': len(search_results),
             'sources': sources,
             'enhanced': True,
-            'generation_mode': 'rag_v3'
+            'generation_mode': 'rag_v3',
+            'llm_used': llm_used
         }
 
     def get_system_status(self) -> Dict[str, Any]:
@@ -431,7 +506,8 @@ INSTRUCTIONS:
                 },
                 'llm': {
                     'provider': 'gemini',
-                    'model': self.llm_client.model_name
+                    'model': self.llm_client.model_name,
+                    'local_fallback': self.local_model_name if self.local_fallback_enabled else None
                 },
                 'features': {
                     'language': 'Portuguese',
