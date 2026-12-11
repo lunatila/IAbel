@@ -49,7 +49,7 @@ IAbel is a **Retrieval-Augmented Generation (RAG)** assistant built during docto
                                            prompt = question + passages + citations
                                                          │
                                                          ▼
-                                           LLM (Gemini API or Ollama), streamed
+                                           LLM: Gemini API, or local Ollama if Gemini fails; streamed
                                            answer in Portuguese, cited (Author, Year)
 ```
 
@@ -108,6 +108,8 @@ Open http://localhost:3000 (API docs at http://localhost:8000/docs). The first s
 | `GOOGLE_API_KEY` | — | Gemini API key |
 | `GEMINI_MODEL` | `gemini-2.5-flash` | Each model has its own daily quota on the free tier |
 | `GEMINI_THINKING_BUDGET` | `1024` | Reasoning tokens, added on top of the answer limit |
+| `LOCAL_LLM_FALLBACK` | `1` | If Gemini fails (quota, 503, no internet), answer with the local Ollama model; `0` turns it off |
+| `OLLAMA_MODEL` | `llama3.2:3b` | Local fallback model; it must already be installed (`ollama pull llama3.2:3b`) |
 
 ---
 
